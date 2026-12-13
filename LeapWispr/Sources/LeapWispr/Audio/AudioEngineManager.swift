@@ -122,9 +122,6 @@ public final class AudioEngineManager: NSObject, ObservableObject {
         self.currentRecordingURL = fileURL
         self.recordingStartTime = Date()
         
-        let engine = AVAudioEngine()
-        let inputNode = engine.inputNode
-        
         // 1. Resolve target input device (Continuity iPhone or System Default)
         var targetDeviceID: AudioDeviceID = 0
         var usedContinuity = false
@@ -139,10 +136,59 @@ public final class AudioEngineManager: NSObject, ObservableObject {
             updateActiveDeviceName()
         }
         
-        // CRITICAL: Explicitly set the input device on the AudioUnit
-        // Without this call, macOS AUHAL defaults to the system default OUTPUT device (Speakers), which has 0 input channels!
-        if let unit = inputNode.audioUnit, targetDeviceID != 0 {
-            var devID = targetDeviceID
+        let bufferCountLock = NSLock()
+        var bufferCount = 0
+        let incrementBufferCount: @Sendable () -> Void = {
+            bufferCountLock.lock()
+            bufferCount += 1
+            bufferCountLock.unlock()
+        }
+        let getBufferCount: @Sendable () -> Int = {
+            bufferCountLock.lock()
+            defer { bufferCountLock.unlock() }
+            return bufferCount
+        }
+        
+        do {
+            try startNewEngine(deviceID: targetDeviceID, fileURL: fileURL, onBufferReceived: incrementBufferCount)
+        } catch {
+            if usedContinuity, let defaultID = getDefaultInputDeviceID() {
+                print("[LeapWispr Audio] Continuity engine start failed (\(error)), falling back to system default...")
+                usedContinuity = false
+                updateActiveDeviceName()
+                try startNewEngine(deviceID: defaultID, fileURL: fileURL, onBufferReceived: incrementBufferCount)
+            } else {
+                throw error
+            }
+        }
+        
+        self.isRecording = true
+        
+        // 2. Watchdog: If Continuity mic was bound but delivers 0 buffers in 400ms (iPhone asleep/standby),
+        // automatically fallback to system default microphone so user recording NEVER fails!
+        if usedContinuity {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in
+                guard let self = self, self.isRecording else { return }
+                if getBufferCount() == 0 {
+                    print("[LeapWispr Audio] ⚠️ Continuity Mic delivered 0 buffers (iPhone in standby). Falling back to system default microphone...")
+                    self.fallbackToSystemDefaultMic()
+                }
+            }
+        }
+    }
+    
+    /// Creates a brand-new AVAudioEngine, binds the target hardware device BEFORE querying formats,
+    /// and installs a tap with matching format so AUHAL never hits a stale cached format mismatch.
+    private func startNewEngine(
+        deviceID: AudioDeviceID,
+        fileURL: URL,
+        onBufferReceived: (@Sendable () -> Void)? = nil
+    ) throws {
+        let engine = AVAudioEngine()
+        let inputNode = engine.inputNode
+        
+        if let unit = inputNode.audioUnit, deviceID != 0 {
+            var devID = deviceID
             let status = AudioUnitSetProperty(
                 unit,
                 kAudioOutputUnitProperty_CurrentDevice,
@@ -154,29 +200,16 @@ public final class AudioEngineManager: NSObject, ObservableObject {
             if status == noErr {
                 print("[LeapWispr Audio] Successfully bound audio input device: \(activeInputDeviceName) (ID: \(devID))")
             } else {
-                print("[LeapWispr Audio] AudioUnitSetProperty failed (\(status)) for device \(devID), attempting system default...")
-                if let fallbackID = getDefaultInputDeviceID() {
-                    var fbID = fallbackID
-                    AudioUnitSetProperty(
-                        unit,
-                        kAudioOutputUnitProperty_CurrentDevice,
-                        kAudioUnitScope_Global,
-                        0,
-                        &fbID,
-                        UInt32(MemoryLayout<AudioDeviceID>.size)
-                    )
-                    usedContinuity = false
-                }
+                print("[LeapWispr Audio] AudioUnitSetProperty failed (\(status)) for device \(devID)")
             }
         } else {
             updateActiveDeviceName()
             print("[LeapWispr Audio] Using system default mic: \(activeInputDeviceName)")
         }
         
-        // 2. Query output format AFTER device is bound to get the exact hardware sample rate & channel layout!
+        // Query output format AFTER device is bound on this fresh engine
         let inputFormat = inputNode.outputFormat(forBus: 0)
-        
-        guard inputFormat.sampleRate > 0 else {
+        guard inputFormat.sampleRate > 0, inputFormat.channelCount > 0 else {
             throw NSError(domain: "LeapWispr", code: -1, userInfo: [NSLocalizedDescriptionKey: "Invalid microphone format."])
         }
         
@@ -188,116 +221,83 @@ public final class AudioEngineManager: NSObject, ObservableObject {
             interleaved: inputFormat.isInterleaved
         )
         self.audioFile = file
+        let streamCallback = self.onAudioBuffer
         
-        var bufferCount = 0
-        inputNode.installTap(onBus: 0, bufferSize: 2048, format: inputFormat) { [weak self] buffer, time in
-            guard let self = self else { return }
-            bufferCount += 1
-            
-            // 1. Compute lightweight audio power for UI meter
-            if let channelData = buffer.floatChannelData?[0] {
-                let frameCount = Int(buffer.frameLength)
-                var sumSquares: Float = 0.0
-                let step = max(1, frameCount / 64)
-                var count = 0
-                for i in stride(from: 0, to: frameCount, by: step) {
-                    let sample = channelData[i]
-                    sumSquares += sample * sample
-                    count += 1
-                }
-                let rms = sqrt(sumSquares / Float(max(1, count)))
-                let normalized = min(max(rms * 15.0, 0.0), 1.0)
+        // Passing `format: nil` uses the node's current output bus format safely
+        inputNode.installTap(onBus: 0, bufferSize: 2048, format: nil) { [weak self] buffer, _ in
+            onBufferReceived?()
+            Self.processTapBuffer(buffer, file: file, streamCallback: streamCallback) { level in
                 DispatchQueue.main.async {
-                    self.audioLevel = normalized
+                    self?.audioLevel = level
                 }
             }
-            
-            // 2. Write audio directly on the tap thread (guaranteed zero dropped packets)
-            if let audioFile = self.audioFile {
-                try? audioFile.write(from: buffer)
-            }
-            
-            // 3. Dispatch to live streaming recognition if registered
-            self.onAudioBuffer?(buffer)
         }
         
         try engine.start()
         self.audioEngine = engine
-        self.isRecording = true
-        
-        // 4. Watchdog: If Continuity mic was bound but delivers 0 buffers in 400ms (iPhone asleep/standby),
-        // automatically fallback to system default microphone so user recording NEVER fails!
-        if usedContinuity {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in
-                guard let self = self, self.isRecording else { return }
-                if bufferCount == 0 {
-                    print("[LeapWispr Audio] ⚠️ Continuity Mic delivered 0 buffers (iPhone in standby). Falling back to system default microphone...")
-                    self.fallbackToSystemDefaultMic()
-                }
-            }
-        }
     }
     
-    /// Automatic live fallback to MacBook Pro / system default microphone
-    private func fallbackToSystemDefaultMic() {
-        guard isRecording, let engine = audioEngine, let fileURL = currentRecordingURL else { return }
-        
-        engine.inputNode.removeTap(onBus: 0)
-        engine.stop()
-        
-        if let unit = engine.inputNode.audioUnit, let defaultID = getDefaultInputDeviceID() {
-            var devID = defaultID
-            AudioUnitSetProperty(
-                unit,
-                kAudioOutputUnitProperty_CurrentDevice,
-                kAudioUnitScope_Global,
-                0,
-                &devID,
-                UInt32(MemoryLayout<AudioDeviceID>.size)
-            )
+    nonisolated private static func processTapBuffer(
+        _ buffer: AVAudioPCMBuffer,
+        file: AVAudioFile,
+        streamCallback: (@Sendable (AVAudioPCMBuffer) -> Void)?,
+        onLevel: @escaping @Sendable (Float) -> Void
+    ) {
+        // 1. Compute lightweight audio power for UI meter
+        if let channelData = buffer.floatChannelData?[0] {
+            let frameCount = Int(buffer.frameLength)
+            var sumSquares: Float = 0.0
+            let step = max(1, frameCount / 64)
+            var count = 0
+            for i in stride(from: 0, to: frameCount, by: step) {
+                let sample = channelData[i]
+                sumSquares += sample * sample
+                count += 1
+            }
+            let rms = sqrt(sumSquares / Float(max(1, count)))
+            let normalized = min(max(rms * 15.0, 0.0), 1.0)
+            onLevel(normalized)
         }
         
-        updateActiveDeviceName()
-        let fallbackFormat = engine.inputNode.outputFormat(forBus: 0)
-        guard fallbackFormat.sampleRate > 0 else { return }
+        // 2. Write audio directly on the tap thread (guaranteed zero dropped packets)
+        try? file.write(from: buffer)
+        
+        // 3. Dispatch to live streaming recognition if registered
+        streamCallback?(buffer)
+    }
+    
+    /// Automatic live fallback to MacBook Pro / system default microphone using a fresh AVAudioEngine
+    private func fallbackToSystemDefaultMic() {
+        guard isRecording, let fileURL = currentRecordingURL else { return }
+        
+        // Tear down the old engine completely so AUHAL / inputNode never retains stale sample rates (e.g. 44.1kHz vs 48kHz)
+        audioEngine?.inputNode.removeTap(onBus: 0)
+        audioEngine?.stop()
+        audioEngine = nil
+        audioFile = nil
+        
+        guard let defaultID = getDefaultInputDeviceID() else {
+            print("[LeapWispr Audio] ❌ No system default input device found for fallback.")
+            return
+        }
+        
+        // Update displayed device name to the system default microphone
+        var nameAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyDeviceNameCFString,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var nameUnmanaged: Unmanaged<CFString>?
+        var nameSz = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
+        if AudioObjectGetPropertyData(defaultID, &nameAddr, 0, nil, &nameSz, &nameUnmanaged) == noErr,
+           let cf = nameUnmanaged?.takeRetainedValue() {
+            self.activeInputDeviceName = cf as String
+        } else {
+            self.activeInputDeviceName = "Default Microphone"
+        }
         
         do {
-            let newFile = try AVAudioFile(
-                forWriting: fileURL,
-                settings: fallbackFormat.settings,
-                commonFormat: fallbackFormat.commonFormat,
-                interleaved: fallbackFormat.isInterleaved
-            )
-            self.audioFile = newFile
-            
-            engine.inputNode.installTap(onBus: 0, bufferSize: 2048, format: fallbackFormat) { [weak self] buffer, time in
-                guard let self = self else { return }
-                
-                if let channelData = buffer.floatChannelData?[0] {
-                    let frameCount = Int(buffer.frameLength)
-                    var sumSquares: Float = 0.0
-                    let step = max(1, frameCount / 64)
-                    var count = 0
-                    for i in stride(from: 0, to: frameCount, by: step) {
-                        let sample = channelData[i]
-                        sumSquares += sample * sample
-                        count += 1
-                    }
-                    let rms = sqrt(sumSquares / Float(max(1, count)))
-                    let normalized = min(max(rms * 15.0, 0.0), 1.0)
-                    DispatchQueue.main.async {
-                        self.audioLevel = normalized
-                    }
-                }
-                
-                if let audioFile = self.audioFile {
-                    try? audioFile.write(from: buffer)
-                }
-                
-                self.onAudioBuffer?(buffer)
-            }
-            
-            try engine.start()
+            try startNewEngine(deviceID: defaultID, fileURL: fileURL)
             print("[LeapWispr Audio] ✅ Successfully switched to fallback mic: \(activeInputDeviceName)")
         } catch {
             print("[LeapWispr Audio] ❌ Failed to start fallback mic: \(error)")
