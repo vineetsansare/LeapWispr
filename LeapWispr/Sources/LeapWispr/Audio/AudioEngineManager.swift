@@ -207,8 +207,10 @@ public final class AudioEngineManager: NSObject, ObservableObject {
             print("[LeapWispr Audio] Using system default mic: \(activeInputDeviceName)")
         }
         
-        // Query output format AFTER device is bound on this fresh engine
-        let inputFormat = inputNode.outputFormat(forBus: 0)
+        // Query hardware input format AFTER device is bound on this fresh engine.
+        // Note: `outputFormat(forBus: 0)` can remain cached at the system default device's rate (e.g. 16kHz Bluetooth HFP),
+        // whereas `inputFormat(forBus: 0)` reflects the actual bound hardware format (e.g. 48kHz).
+        let inputFormat = inputNode.inputFormat(forBus: 0)
         guard inputFormat.sampleRate > 0, inputFormat.channelCount > 0 else {
             throw NSError(domain: "LeapWispr", code: -1, userInfo: [NSLocalizedDescriptionKey: "Invalid microphone format."])
         }
@@ -223,8 +225,8 @@ public final class AudioEngineManager: NSObject, ObservableObject {
         self.audioFile = file
         let streamCallback = self.onAudioBuffer
         
-        // Passing `format: nil` uses the node's current output bus format safely
-        inputNode.installTap(onBus: 0, bufferSize: 2048, format: nil) { [weak self] buffer, _ in
+        // Pass explicit `inputFormat` matching the bound hardware input bus
+        inputNode.installTap(onBus: 0, bufferSize: 2048, format: inputFormat) { [weak self] buffer, _ in
             onBufferReceived?()
             Self.processTapBuffer(buffer, file: file, streamCallback: streamCallback) { level in
                 DispatchQueue.main.async {
@@ -266,15 +268,28 @@ public final class AudioEngineManager: NSObject, ObservableObject {
         streamCallback?(buffer)
     }
     
+    private func teardownEngine() {
+        let oldEngine = audioEngine
+        oldEngine?.inputNode.removeTap(onBus: 0)
+        oldEngine?.stop()
+        audioEngine = nil
+        audioFile = nil
+        
+        // Keep the stopped AVAudioEngine alive briefly so in-flight CoreAudio
+        // IOUnitPropertyListener callbacks (e.g. Bluetooth HFP -> A2DP route switch) never hit a dangling pointer.
+        if let retained = oldEngine {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+                _ = retained
+            }
+        }
+    }
+    
     /// Automatic live fallback to MacBook Pro / system default microphone using a fresh AVAudioEngine
     private func fallbackToSystemDefaultMic() {
         guard isRecording, let fileURL = currentRecordingURL else { return }
         
         // Tear down the old engine completely so AUHAL / inputNode never retains stale sample rates (e.g. 44.1kHz vs 48kHz)
-        audioEngine?.inputNode.removeTap(onBus: 0)
-        audioEngine?.stop()
-        audioEngine = nil
-        audioFile = nil
+        teardownEngine()
         
         guard let defaultID = getDefaultInputDeviceID() else {
             print("[LeapWispr Audio] ❌ No system default input device found for fallback.")
@@ -307,10 +322,7 @@ public final class AudioEngineManager: NSObject, ObservableObject {
     public func stopRecording() -> URL? {
         guard isRecording else { return nil }
         
-        audioEngine?.inputNode.removeTap(onBus: 0)
-        audioEngine?.stop()
-        audioEngine = nil
-        audioFile = nil
+        teardownEngine()
         self.onAudioBuffer = nil
         
         self.isRecording = false
