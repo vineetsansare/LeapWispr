@@ -116,7 +116,7 @@ public final class ToneTransformService: Sendable {
             var request = URLRequest(url: url)
             request.httpMethod = "POST"
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-            request.timeoutInterval = 4.0
+            request.timeoutInterval = 12.0
             request.httpBody = payloadData
             
             do {

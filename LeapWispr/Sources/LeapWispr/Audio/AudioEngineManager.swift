@@ -164,13 +164,14 @@ public final class AudioEngineManager: NSObject, ObservableObject {
         
         self.isRecording = true
         
-        // 2. Watchdog: If Continuity mic was bound but delivers 0 buffers in 400ms (iPhone asleep/standby),
+        // 2. Watchdog: If Continuity mic was bound but delivers 0 buffers in 2.0s (iPhone asleep/out of range),
         // automatically fallback to system default microphone so user recording NEVER fails!
+        // Note: Continuity Mic takes ~0.5-1.5s to wake over Wi-Fi/BLE, so 2.0s avoids premature fallback.
         if usedContinuity {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
                 guard let self = self, self.isRecording else { return }
                 if getBufferCount() == 0 {
-                    print("[LeapWispr Audio] ⚠️ Continuity Mic delivered 0 buffers (iPhone in standby). Falling back to system default microphone...")
+                    print("[LeapWispr Audio] ⚠️ Continuity Mic delivered 0 buffers in 2.0s (iPhone in standby). Falling back to system default microphone...")
                     self.fallbackToSystemDefaultMic()
                 }
             }
@@ -201,6 +202,7 @@ public final class AudioEngineManager: NSObject, ObservableObject {
                 print("[LeapWispr Audio] Successfully bound audio input device: \(activeInputDeviceName) (ID: \(devID))")
             } else {
                 print("[LeapWispr Audio] AudioUnitSetProperty failed (\(status)) for device \(devID)")
+                throw NSError(domain: "LeapWispr", code: Int(status), userInfo: [NSLocalizedDescriptionKey: "Failed to bind audio input device (OSStatus \(status))."])
             }
         } else {
             updateActiveDeviceName()
