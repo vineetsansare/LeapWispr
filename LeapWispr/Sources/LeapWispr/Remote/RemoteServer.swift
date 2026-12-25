@@ -118,6 +118,12 @@ public final class RemoteServer: @unchecked Sendable {
                 let json = "{\"status\":\"ok\",\"tone\":\"\(currentTone)\"}"
                 self.sendResponse(connection: connection, contentType: "application/json", body: json)
             }
+        } else if path == "/api/reset" {
+            Task { @MainActor in
+                DictationCoordinator.shared.resetAndRecover()
+                let json = "{\"status\":\"ok\",\"reset\":true}"
+                self.sendResponse(connection: connection, contentType: "application/json", body: json)
+            }
         } else if path == "/api/status" {
             Task { @MainActor in
                 let isRecording = AudioEngineManager.shared.isRecording

@@ -73,6 +73,76 @@ public final class AudioEngineManager: NSObject, ObservableObject {
         return nil
     }
     
+    /// Thread-safe counter for tap buffer watchdog
+    private final class TapCounter: @unchecked Sendable {
+        private let lock = NSLock()
+        private var count = 0
+        func increment() {
+            lock.lock()
+            count += 1
+            lock.unlock()
+        }
+        func value() -> Int {
+            lock.lock()
+            defer { lock.unlock() }
+            return count
+        }
+    }
+    
+    /// Returns the human-readable name for a CoreAudio device ID
+    private func getDeviceName(id: AudioDeviceID) -> String? {
+        var nameAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyDeviceNameCFString,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var nameUnmanaged: Unmanaged<CFString>?
+        var nameSz = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
+        if AudioObjectGetPropertyData(id, &nameAddr, 0, nil, &nameSz, &nameUnmanaged) == noErr,
+           let cf = nameUnmanaged?.takeRetainedValue() {
+            return cf as String
+        }
+        return nil
+    }
+    
+    /// Returns the built-in MacBook microphone device ID as a rock-solid fallback
+    public func getBuiltInMicDeviceID() -> AudioDeviceID? {
+        var propertyAddress = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDevices,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var dataSize: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(AudioObjectID(kAudioObjectSystemObject), &propertyAddress, 0, nil, &dataSize) == noErr else { return nil }
+        let count = Int(dataSize) / MemoryLayout<AudioDeviceID>.size
+        var devices = [AudioDeviceID](repeating: 0, count: count)
+        guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &propertyAddress, 0, nil, &dataSize, &devices) == noErr else { return nil }
+        
+        for id in devices {
+            var streamAddr = AudioObjectPropertyAddress(
+                mSelector: kAudioDevicePropertyStreams,
+                mScope: kAudioDevicePropertyScopeInput,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            var streamSize: UInt32 = 0
+            AudioObjectGetPropertyDataSize(id, &streamAddr, 0, nil, &streamSize)
+            guard streamSize > 0 else { continue }
+            
+            var transportAddr = AudioObjectPropertyAddress(
+                mSelector: kAudioDevicePropertyTransportType,
+                mScope: kAudioObjectPropertyScopeGlobal,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            var transport: UInt32 = 0
+            var transportSz = UInt32(MemoryLayout<UInt32>.size)
+            if AudioObjectGetPropertyData(id, &transportAddr, 0, nil, &transportSz, &transport) == noErr,
+               transport == kAudioDeviceTransportTypeBuiltIn {
+                return id
+            }
+        }
+        return nil
+    }
+    
     /// Returns the system default input hardware device ID
     public func getDefaultInputDeviceID() -> AudioDeviceID? {
         var defaultDeviceAddress = AudioObjectPropertyAddress(
@@ -97,21 +167,23 @@ public final class AudioEngineManager: NSObject, ObservableObject {
             return
         }
         
-        if let defaultDeviceId = getDefaultInputDeviceID() {
-            var nameAddr = AudioObjectPropertyAddress(
-                mSelector: kAudioDevicePropertyDeviceNameCFString,
-                mScope: kAudioObjectPropertyScopeGlobal,
-                mElement: kAudioObjectPropertyElementMain
-            )
-            var nameUnmanaged: Unmanaged<CFString>?
-            var nameSz = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
-            if AudioObjectGetPropertyData(defaultDeviceId, &nameAddr, 0, nil, &nameSz, &nameUnmanaged) == noErr,
-               let cf = nameUnmanaged?.takeRetainedValue() {
-                self.activeInputDeviceName = cf as String
-                return
-            }
+        if let defaultDeviceId = getDefaultInputDeviceID(),
+           let name = getDeviceName(id: defaultDeviceId) {
+            self.activeInputDeviceName = name
+            return
         }
         self.activeInputDeviceName = "Default Microphone"
+    }
+    
+    /// Hard-resets any wedged audio engine state so recording can always recover cleanly
+    public func resetAudioSystem() {
+        teardownEngine()
+        self.onAudioBuffer = nil
+        self.isRecording = false
+        self.audioLevel = 0.0
+        self.recordingStartTime = nil
+        updateActiveDeviceName()
+        print("[LeapWispr Audio] 🔄 Audio system reset complete. Active mic: \(activeInputDeviceName)")
     }
     
     public func startRecording() throws {
@@ -122,56 +194,72 @@ public final class AudioEngineManager: NSObject, ObservableObject {
         self.currentRecordingURL = fileURL
         self.recordingStartTime = Date()
         
-        // 1. Resolve target input device (Continuity iPhone or System Default)
-        var targetDeviceID: AudioDeviceID = 0
-        var usedContinuity = false
+        // 1. Build ordered candidate list: [Continuity (if preferred), System Default, Built-In MacBook Mic]
+        var candidates: [(id: AudioDeviceID, name: String, isContinuity: Bool)] = []
         
         if AppSettings.shared.audioInputMode == .preferContinuity,
            let continuity = findContinuityDevice() {
-            targetDeviceID = continuity.id
-            self.activeInputDeviceName = continuity.name
-            usedContinuity = true
-        } else if let defaultID = getDefaultInputDeviceID() {
-            targetDeviceID = defaultID
-            updateActiveDeviceName()
+            candidates.append((continuity.id, continuity.name, true))
         }
-        
-        let bufferCountLock = NSLock()
-        var bufferCount = 0
-        let incrementBufferCount: @Sendable () -> Void = {
-            bufferCountLock.lock()
-            bufferCount += 1
-            bufferCountLock.unlock()
-        }
-        let getBufferCount: @Sendable () -> Int = {
-            bufferCountLock.lock()
-            defer { bufferCountLock.unlock() }
-            return bufferCount
-        }
-        
-        do {
-            try startNewEngine(deviceID: targetDeviceID, fileURL: fileURL, onBufferReceived: incrementBufferCount)
-        } catch {
-            if usedContinuity, let defaultID = getDefaultInputDeviceID() {
-                print("[LeapWispr Audio] Continuity engine start failed (\(error)), falling back to system default...")
-                usedContinuity = false
-                updateActiveDeviceName()
-                try startNewEngine(deviceID: defaultID, fileURL: fileURL, onBufferReceived: incrementBufferCount)
-            } else {
-                throw error
+        if let defaultID = getDefaultInputDeviceID() {
+            let name = getDeviceName(id: defaultID) ?? "Default Microphone"
+            if !candidates.contains(where: { $0.id == defaultID }) {
+                candidates.append((defaultID, name, false))
             }
+        }
+        if let builtInID = getBuiltInMicDeviceID() {
+            let name = getDeviceName(id: builtInID) ?? "MacBook Pro Microphone"
+            if !candidates.contains(where: { $0.id == builtInID }) {
+                candidates.append((builtInID, name, false))
+            }
+        }
+        
+        let tapCounter = TapCounter()
+        var started = false
+        var usedContinuity = false
+        var lastError: Error?
+        
+        for candidate in candidates {
+            self.activeInputDeviceName = candidate.name
+            do {
+                try startNewEngine(deviceID: candidate.id, fileURL: fileURL) {
+                    tapCounter.increment()
+                }
+                usedContinuity = candidate.isContinuity
+                started = true
+                break
+            } catch {
+                print("[LeapWispr Audio] ⚠️ Candidate '\(candidate.name)' (ID \(candidate.id)) failed: \(error.localizedDescription). Retrying once...")
+                teardownEngine()
+                usleep(120_000) // 120ms settle for CoreAudio route transitions (e.g. error 35 / Bluetooth HFP)
+                do {
+                    try startNewEngine(deviceID: candidate.id, fileURL: fileURL) {
+                        tapCounter.increment()
+                    }
+                    usedContinuity = candidate.isContinuity
+                    started = true
+                    break
+                } catch {
+                    print("[LeapWispr Audio] ❌ Candidate '\(candidate.name)' failed after retry: \(error.localizedDescription)")
+                    teardownEngine()
+                    lastError = error
+                }
+            }
+        }
+        
+        guard started else {
+            throw lastError ?? NSError(domain: "LeapWispr", code: -1, userInfo: [NSLocalizedDescriptionKey: "No working microphone available."])
         }
         
         self.isRecording = true
         
         // 2. Watchdog: If Continuity mic was bound but delivers 0 buffers in 2.0s (iPhone asleep/out of range),
-        // automatically fallback to system default microphone so user recording NEVER fails!
-        // Note: Continuity Mic takes ~0.5-1.5s to wake over Wi-Fi/BLE, so 2.0s avoids premature fallback.
+        // automatically fallback to system default / built-in microphone so user recording NEVER fails!
         if usedContinuity {
             DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
                 guard let self = self, self.isRecording else { return }
-                if getBufferCount() == 0 {
-                    print("[LeapWispr Audio] ⚠️ Continuity Mic delivered 0 buffers in 2.0s (iPhone in standby). Falling back to system default microphone...")
+                if tapCounter.value() == 0 {
+                    print("[LeapWispr Audio] ⚠️ Continuity Mic delivered 0 buffers in 2.0s (iPhone in standby). Falling back...")
                     self.fallbackToSystemDefaultMic()
                 }
             }
@@ -286,39 +374,34 @@ public final class AudioEngineManager: NSObject, ObservableObject {
         }
     }
     
-    /// Automatic live fallback to MacBook Pro / system default microphone using a fresh AVAudioEngine
+    /// Automatic live fallback to System Default or Built-in MacBook Pro microphone using a fresh AVAudioEngine
     private func fallbackToSystemDefaultMic() {
         guard isRecording, let fileURL = currentRecordingURL else { return }
         
-        // Tear down the old engine completely so AUHAL / inputNode never retains stale sample rates (e.g. 44.1kHz vs 48kHz)
+        // Tear down the old engine completely so AUHAL / inputNode never retains stale sample rates
         teardownEngine()
         
-        guard let defaultID = getDefaultInputDeviceID() else {
-            print("[LeapWispr Audio] ❌ No system default input device found for fallback.")
-            return
+        var fallbackIDs: [AudioDeviceID] = []
+        if let defaultID = getDefaultInputDeviceID() {
+            fallbackIDs.append(defaultID)
+        }
+        if let builtInID = getBuiltInMicDeviceID(), !fallbackIDs.contains(builtInID) {
+            fallbackIDs.append(builtInID)
         }
         
-        // Update displayed device name to the system default microphone
-        var nameAddr = AudioObjectPropertyAddress(
-            mSelector: kAudioDevicePropertyDeviceNameCFString,
-            mScope: kAudioObjectPropertyScopeGlobal,
-            mElement: kAudioObjectPropertyElementMain
-        )
-        var nameUnmanaged: Unmanaged<CFString>?
-        var nameSz = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
-        if AudioObjectGetPropertyData(defaultID, &nameAddr, 0, nil, &nameSz, &nameUnmanaged) == noErr,
-           let cf = nameUnmanaged?.takeRetainedValue() {
-            self.activeInputDeviceName = cf as String
-        } else {
-            self.activeInputDeviceName = "Default Microphone"
+        for id in fallbackIDs {
+            self.activeInputDeviceName = getDeviceName(id: id) ?? "Default Microphone"
+            do {
+                try startNewEngine(deviceID: id, fileURL: fileURL)
+                print("[LeapWispr Audio] ✅ Successfully switched to fallback mic: \(activeInputDeviceName)")
+                return
+            } catch {
+                print("[LeapWispr Audio] ⚠️ Fallback mic '\(activeInputDeviceName)' failed: \(error.localizedDescription)")
+                teardownEngine()
+            }
         }
         
-        do {
-            try startNewEngine(deviceID: defaultID, fileURL: fileURL)
-            print("[LeapWispr Audio] ✅ Successfully switched to fallback mic: \(activeInputDeviceName)")
-        } catch {
-            print("[LeapWispr Audio] ❌ Failed to start fallback mic: \(error)")
-        }
+        print("[LeapWispr Audio] ❌ All fallback microphones failed.")
     }
     
     public func stopRecording() -> URL? {

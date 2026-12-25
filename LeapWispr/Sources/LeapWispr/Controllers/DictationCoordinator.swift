@@ -46,10 +46,26 @@ public final class DictationCoordinator: ObservableObject {
     
     public func toggleDictation() {
         if audioManager.isRecording {
+            // Self-heal: if recording has been wedged open for > 5 minutes, reset instead of processing stale audio
+            if audioManager.recordingDuration > 300 {
+                print("[LeapWispr] ⚠️ Detected stale recording state (>300s). Auto-resetting audio system...")
+                resetAndRecover()
+                startDictation()
+                return
+            }
             stopAndProcessDictation()
         } else {
             startDictation()
         }
+    }
+    
+    /// Hard-resets audio engine, speech recognition, HUD, and global hotkey monitors (auto-recovery)
+    public func resetAndRecover() {
+        _ = speechProvider.stopLiveRecognition()
+        audioManager.resetAudioSystem()
+        pillHUD.hideImmediately()
+        HotkeyManager.shared.startMonitoring()
+        print("[LeapWispr] ✅ Audio, speech, and hotkey subsystems reset.")
     }
     
     public func startDictation() {

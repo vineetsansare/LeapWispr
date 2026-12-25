@@ -23,6 +23,19 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         // Start local remote server for iPhone 14 Pro Max wireless control
         RemoteServer.shared.start()
         
+        // Auto-recover audio & hotkey monitors whenever Mac wakes from sleep
+        NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification,
+            object: nil,
+            queue: .main
+        ) { _ in
+            Task { @MainActor in
+                if !AudioEngineManager.shared.isRecording {
+                    DictationCoordinator.shared.resetAndRecover()
+                }
+            }
+        }
+        
         // Initial setup prompt
         checkInitialPermissions()
     }

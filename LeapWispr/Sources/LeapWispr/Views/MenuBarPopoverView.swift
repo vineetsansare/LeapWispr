@@ -406,12 +406,22 @@ public struct MenuBarPopoverView: View {
     }
     
     private var footerView: some View {
-        HStack {
+        HStack(spacing: 12) {
             Button(action: onOpenSettings) {
                 Label("Settings", systemImage: "gearshape")
                     .font(.system(size: 11))
             }
             .buttonStyle(.plain)
+            
+            Button(action: {
+                DictationCoordinator.shared.resetAndRecover()
+            }) {
+                Label("Reset Mic", systemImage: "arrow.clockwise")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.blue)
+            }
+            .buttonStyle(.plain)
+            .help("Reset microphone, speech recognizer, and hotkey listener")
             
             Spacer()
             
